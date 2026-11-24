@@ -81,6 +81,15 @@ typedef struct {
 #define PRIO_STATE            (tskIDLE_PRIORITY + 4)
 #define PRIO_BUTTON           (tskIDLE_PRIORITY + 3)
 #define PRIO_MONITOR          (tskIDLE_PRIORITY + 1)
+
+/* Lock / servo pulse widths on TIM2 (1 count = 1 us, period 20 ms) */
+#define LOCK_CLOSED_US        1000    /* 1 ms pulse: locked */
+#define LOCK_OPEN_US          2000    /* 2 ms pulse: open   */
+
+#define ALARM_BLINK_MS        250     /* LED2 toggle period during Alarm */
+
+#define SIMULATE_SENSORS      1       /* 1 = button stands in for ToF and NFC */
+#define LONG_PRESS_MS         1000    /* simulation: long press = wrong token */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -112,6 +121,8 @@ SemaphoreHandle_t i2cMutex          = NULL;  /* I2C2: VL53L0X, HTS221, M24SR */
 SemaphoreHandle_t logMutex          = NULL;  /* printf from several tasks    */
 TimerHandle_t     stateTimer        = NULL;
 
+TimerHandle_t     alarmBlinkTimer   = NULL;
+
 static volatile State_t  currentState   = ST_IDLE;
 static volatile uint32_t timerGen       = 0;
 static volatile uint32_t droppedEvents  = 0;
@@ -134,6 +145,9 @@ static void post_event(EventType_t type, int32_t value);
 static void enter_state(State_t s);
 static const char *state_name(State_t s);
 void log_printf(const char *fmt, ...);
+
+static void AlarmBlinkCallback(TimerHandle_t t);
+static void lock_set(uint32_t pulse_us);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -143,7 +157,12 @@ int _write(int file, char *ptr, int len)
   (void)file;
   for (int i = 0; i < len; i++)
   {
-    ITM_SendChar(*ptr++);
+    if (ptr[i] == '\n')
+    {
+      uint8_t cr = '\r';      /* terminals need \r\n to start a new line */
+      HAL_UART_Transmit(&huart1, &cr, 1, HAL_MAX_DELAY);
+    }
+    HAL_UART_Transmit(&huart1, (uint8_t *)&ptr[i], 1, HAL_MAX_DELAY);
   }
   return len;
 }
@@ -163,7 +182,8 @@ int main(void)
   /* MCU Configuration--------------------------------------------------------*/
 
   /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+
+	HAL_Init();
 
   /* USER CODE BEGIN Init */
 
@@ -182,7 +202,8 @@ int main(void)
   MX_USART1_UART_Init();
   MX_TIM2_Init();
   /* USER CODE BEGIN 2 */
-
+  /* Start the lock PWM on LED1 (PA5, TIM2_CH1). Pulse 1000 = closed. */
+  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -190,6 +211,8 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
+  i2cMutex = xSemaphoreCreateMutex();   /* has priority inheritance */
+  logMutex = xSemaphoreCreateMutex();
   /* USER CODE END RTOS_MUTEX */
 
   /* USER CODE BEGIN RTOS_SEMAPHORES */
@@ -198,10 +221,24 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_TIMERS */
   /* start timers, add new ones, ... */
+  /* One-shot timer, re-armed with a new period on every state change */
+  stateTimer = xTimerCreate("stateTmr",
+		  pdMS_TO_TICKS(TIMEOUT_DELIVERY_MS),
+		  pdFALSE,            /* one-shot */
+		  (void *)0,          /* timer ID = generation */
+		  StateTimerCallback);
+
+  /* Auto-reload timer that blinks LED2 while in Alarm */
+  alarmBlinkTimer = xTimerCreate("alarmBlink",
+                                 pdMS_TO_TICKS(ALARM_BLINK_MS),
+                                 pdTRUE,            /* auto-reload */
+                                 NULL,
+                                 AlarmBlinkCallback);
   /* USER CODE END RTOS_TIMERS */
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
+  eventQueue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(Event_t));
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -210,6 +247,15 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+  configASSERT(i2cMutex && logMutex && stateTimer && alarmBlinkTimer && eventQueue);
+
+  xTaskCreate(StateTask,   "State",   STACK_STATE,   NULL, PRIO_STATE,   &stateTaskHandle);
+  xTaskCreate(ButtonTask,  "Button",  STACK_BUTTON,  NULL, PRIO_BUTTON,  &buttonTaskHandle);
+  xTaskCreate(MonitorTask, "Monitor", STACK_MONITOR, NULL, PRIO_MONITOR, &monitorTaskHandle);
+
+  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle);
+
+
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -685,7 +731,280 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+/* ---------- printf guarded by a Mutex (call from tasks only) ---------- */
+void log_printf(const char *fmt, ...){
+	va_list args;
+	xSemaphoreTake(logMutex, portMAX_DELAY);
+	va_start(args, fmt);
+	vprintf(fmt, args);
+	va_end(args);
+	xSemaphoreGive(logMutex);
+}
 
+/* ---------- Interrupts: only set a notification bit (deferred work) ---------- */
+void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
+	BaseType_t woken = pdFALSE;
+
+	if((GPIO_Pin == BUTTON_EXTI13_Pin) && (buttonTaskHandle != NULL)){
+		xTaskNotifyFromISR(buttonTaskHandle, FLAG_BUTTON, eSetBits, &woken);
+	}
+
+	// PC7 and PE4 are added here in phases 2 and 3
+
+	portYIELD_FROM_ISR(woken); // switch now if a higher-priority take woke
+}
+
+/* ---------- Post an event to the state machine without blocking ---------- */
+static void post_event(EventType_t type, int32_t value){
+	Event_t ev = {type, value, xTaskGetTickCount()};
+
+	if (xQueueSend(eventQueue, &ev, 0) != pdPASS){
+		droppedEvents++; //It won't block here - the timer task also calls this
+	}
+}
+
+/* ---------- Software timer callback: runs in the timer service task ---------- */
+static void StateTimerCallback(TimerHandle_t  t){
+	post_event(EV_TIMEOUT, (int32_t)(uint32_t) pvTimerGetTimerID(t));
+}
+
+/* Set the lock/servo position: TIM2 CH1 compare value = pulse width in us */
+static void lock_set(uint32_t pulse_us)
+{
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, pulse_us);
+}
+
+/* Runs in the timer service task every ALARM_BLINK_MS while in Alarm */
+static void AlarmBlinkCallback(TimerHandle_t t)
+{
+  (void)t;
+  if (currentState != ST_ALARM)
+  {
+    /* A blink that fired just as the alarm ended: make sure LED2 ends off */
+    HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+    return;
+  }
+  HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
+}
+
+/* ---------- State entry actions ---------- */
+static void enter_state(State_t s)
+{
+  currentState = s;
+
+  /* New generation: a timeout already queued for the old state is ignored */
+  timerGen++;
+  vTimerSetTimerID(stateTimer, (void *)timerGen);
+  xTimerStop(stateTimer, 0);
+
+  /* Leaving any state turns the alarm off */
+  xTimerStop(alarmBlinkTimer, 0);
+  HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+
+  switch (s)
+  {
+    case ST_IDLE:                       /* empty and locked */
+      lock_set(LOCK_CLOSED_US);
+      break;
+
+    case ST_DELIVERY:                   /* chute open for the courier */
+      lock_set(LOCK_OPEN_US);
+      xTimerChangePeriod(stateTimer, pdMS_TO_TICKS(TIMEOUT_DELIVERY_MS), 0);
+      break;
+
+    case ST_STORED:                     /* package inside, locked */
+      lock_set(LOCK_CLOSED_US);
+      break;
+
+    case ST_RETRIEVAL:                  /* owner authenticated, lock open */
+      lock_set(LOCK_OPEN_US);
+      xTimerChangePeriod(stateTimer, pdMS_TO_TICKS(TIMEOUT_RETRIEVAL_MS), 0);
+      break;
+
+    case ST_ALARM:                      /* failed authentication, stays locked */
+      lock_set(LOCK_CLOSED_US);
+      xTimerStart(alarmBlinkTimer, 0);
+      xTimerChangePeriod(stateTimer, pdMS_TO_TICKS(TIMEOUT_ALARM_MS), 0);
+      break;
+
+    default:
+      lock_set(LOCK_CLOSED_US);
+      break;
+  }
+
+  /* TODO Phase 4: post the state change to wifiTxQueue for the phone */
+  log_printf("[%lu ms] -> %s\n", (unsigned long)xTaskGetTickCount(), state_name(s));
+}
+
+static const char *state_name(State_t s)
+{
+  switch (s)
+  {
+    case ST_IDLE:      return "IDLE";
+    case ST_DELIVERY:  return "DELIVERY";
+    case ST_STORED:    return "PACKAGE_STORED";
+    case ST_RETRIEVAL: return "RETRIEVAL";
+    case ST_ALARM:     return "ALARM";
+    default:           return "?";
+  }
+}
+
+/* ---------- State machine task: the only task that changes state ---------- */
+static void StateTask(void *arg)
+{
+  Event_t ev;
+  (void)arg;
+
+  log_printf("Project 2 start\n");
+  enter_state(ST_IDLE);
+
+  for (;;)
+  {
+    if (xQueueReceive(eventQueue, &ev, portMAX_DELAY) != pdPASS)
+    {
+      continue;
+    }
+
+    //Drop a timeout that belongs to a state we already left
+    if ((ev.type == EV_TIMEOUT) && ((uint32_t)ev.value != timerGen))
+    {
+      continue;
+    }
+
+    switch (currentState)
+    {
+      case ST_IDLE:
+        if (ev.type == EV_DELIVERY_REQUEST)        enter_state(ST_DELIVERY);
+        break;
+
+      case ST_DELIVERY:
+        if (ev.type == EV_PACKAGE_PRESENT)         enter_state(ST_STORED);
+        else if (ev.type == EV_TIMEOUT)            enter_state(ST_IDLE);
+        break;
+
+      case ST_STORED:
+        if (ev.type == EV_AUTH_OK)                 enter_state(ST_RETRIEVAL);
+        else if (ev.type == EV_AUTH_FAIL)          enter_state(ST_ALARM);
+        break;
+
+      case ST_RETRIEVAL:
+        if (ev.type == EV_PACKAGE_REMOVED)         enter_state(ST_IDLE);
+        else if (ev.type == EV_TIMEOUT)            enter_state(ST_STORED);  //relock
+        break;
+
+      case ST_ALARM:
+        if (ev.type == EV_TIMEOUT)                 enter_state(ST_STORED);
+        break;
+
+      default:
+        enter_state(ST_IDLE);
+        break;
+    }
+  }
+}
+
+/* ---------- Button deferred task: debounce, then post an event ---------- */
+static void ButtonTask(void *arg)
+{
+  uint32_t bits;
+  (void)arg;
+
+  for (;;)
+  {
+    /* Sleep until the ISR sets a bit; clear all bits on exit */
+    xTaskNotifyWait(0, 0xFFFFFFFFUL, &bits, portMAX_DELAY);
+
+    if (bits & FLAG_BUTTON)
+    {
+      vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
+      xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);   /* discard bounce bits */
+
+      /* Released within 50 ms = bounce, not a real press */
+      if (HAL_GPIO_ReadPin(BUTTON_EXTI13_GPIO_Port, BUTTON_EXTI13_Pin) != GPIO_PIN_RESET)
+      {
+        continue;
+      }
+
+#if SIMULATE_SENSORS
+      /* Test mode: measure how long the button is held (max 3 s) */
+      TickType_t start = xTaskGetTickCount();
+      while ((HAL_GPIO_ReadPin(BUTTON_EXTI13_GPIO_Port, BUTTON_EXTI13_Pin) == GPIO_PIN_RESET) &&
+             ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(3000)))
+      {
+        vTaskDelay(pdMS_TO_TICKS(20));
+      }
+      xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);   /* discard release bounce */
+      BaseType_t longPress = ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(LONG_PRESS_MS));
+
+      /* The button stands in for whichever sensor would fire in this state */
+      switch (currentState)
+      {
+        case ST_IDLE:
+          log_printf("Button: delivery request\n");
+          post_event(EV_DELIVERY_REQUEST, 0);
+          break;
+
+        case ST_DELIVERY:
+          log_printf("SIM: package placed\n");
+          post_event(EV_PACKAGE_PRESENT, 0);
+          break;
+
+        case ST_STORED:
+          if (longPress)
+          {
+            log_printf("SIM: wrong token\n");
+            post_event(EV_AUTH_FAIL, 0);
+          }
+          else
+          {
+            log_printf("SIM: valid token\n");
+            post_event(EV_AUTH_OK, 0);
+          }
+          break;
+
+        case ST_RETRIEVAL:
+          log_printf("SIM: package removed\n");
+          post_event(EV_PACKAGE_REMOVED, 0);
+          break;
+
+        default:   /* Alarm: the button does nothing */
+          break;
+      }
+#else
+      log_printf("Button: delivery request\n");
+      post_event(EV_DELIVERY_REQUEST, 0);
+#endif
+    }
+  }
+}
+
+/* ---------- Debug monitor: stack and heap use every 10 s (Requirement 7) ----------
+ * This periodic wake-up costs power; Phase 6 lengthens or removes it. */
+static void MonitorTask(void *arg)
+{
+  (void)arg;
+
+  for (;;)
+  {
+    vTaskDelay(pdMS_TO_TICKS(10000));
+
+    log_printf("--- %lu ms | state %s | dropped events %lu ---\n",
+               (unsigned long)xTaskGetTickCount(),
+               state_name(currentState),
+               (unsigned long)droppedEvents);
+
+    // High-water mark = the LEAST free stack ever seen, in words
+    log_printf("Stack free (bytes): State %lu, Button %lu, Monitor %lu\n",
+               (unsigned long)(uxTaskGetStackHighWaterMark(stateTaskHandle)   * sizeof(StackType_t)),
+               (unsigned long)(uxTaskGetStackHighWaterMark(buttonTaskHandle)  * sizeof(StackType_t)),
+               (unsigned long)(uxTaskGetStackHighWaterMark(monitorTaskHandle) * sizeof(StackType_t)));
+
+    log_printf("Heap: free %u, minimum ever free %u, total %u bytes\n",
+               (unsigned)xPortGetFreeHeapSize(),
+               (unsigned)xPortGetMinimumEverFreeHeapSize(),
+               (unsigned)configTOTAL_HEAP_SIZE);
+  }
+}
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -699,10 +1018,8 @@ void StartDefaultTask(void *argument)
 {
   /* USER CODE BEGIN 5 */
   /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1);
-  }
+	(void)argument;
+	vTaskDelete(NULL);   /* not used: our tasks are created in RTOS_THREADS */
   /* USER CODE END 5 */
 }
 
