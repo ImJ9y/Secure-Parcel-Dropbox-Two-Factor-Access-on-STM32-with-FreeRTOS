@@ -6,3 +6,7 @@ Debug/
 # No Settings file
 .settings/
 .vscode/
+
+
+#No invisible files MacOS
+.DS_Store

@@ -29,6 +29,11 @@
 #include "queue.h"
 #include "semphr.h"
 #include "timers.h"
+
+#include "wifi.h"
+#include "wifi_secrets.h"
+#include "tofl_driver.h"
+
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,6 +61,10 @@ typedef struct {
   int32_t     value;   /* event data; for EV_TIMEOUT = timer generation */
   TickType_t  tick;    /* when it was posted (1 tick = 1 ms)            */
 } Event_t;
+
+typedef struct {
+  char text[64];
+} WifiMsg_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -90,6 +99,11 @@ typedef struct {
 
 #define SIMULATE_SENSORS      1       /* 1 = button stands in for ToF and NFC */
 #define LONG_PRESS_MS         1000    /* simulation: long press = wrong token */
+
+#define STACK_WIFI            512     /* words; driver calls + printf */
+#define PRIO_WIFI             (tskIDLE_PRIORITY + 1)   /* lowest: the driver busy-waits */
+
+#define WIFI_TXQ_LEN          8
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -99,6 +113,8 @@ typedef struct {
 
 /* Private variables ---------------------------------------------------------*/
 I2C_HandleTypeDef hi2c2;
+
+SPI_HandleTypeDef hspi3;
 
 TIM_HandleTypeDef htim2;
 
@@ -126,6 +142,12 @@ TimerHandle_t     alarmBlinkTimer   = NULL;
 static volatile State_t  currentState   = ST_IDLE;
 static volatile uint32_t timerGen       = 0;
 static volatile uint32_t droppedEvents  = 0;
+
+extern SPI_HandleTypeDef hspi;   /* the WiFi driver's SPI3 handle (es_wifi_io.c) */
+TaskHandle_t      wifiTaskHandle    = NULL;
+
+QueueHandle_t     wifiTxQueue       = NULL;
+static volatile uint32_t wifiDropped = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -134,6 +156,7 @@ static void MX_GPIO_Init(void);
 static void MX_I2C2_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_TIM2_Init(void);
+static void MX_SPI3_Init(void);
 void StartDefaultTask(void *argument);
 
 /* USER CODE BEGIN PFP */
@@ -148,6 +171,11 @@ void log_printf(const char *fmt, ...);
 
 static void AlarmBlinkCallback(TimerHandle_t t);
 static void lock_set(uint32_t pulse_us);
+
+static void WiFiTask(void *arg);
+
+void notify_phone(const char *fmt, ...);
+static const char *state_message(State_t s);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -238,6 +266,8 @@ int main(void)
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
   eventQueue = xQueueCreate(EVENT_QUEUE_LEN, sizeof(Event_t));
+
+  wifiTxQueue = xQueueCreate(WIFI_TXQ_LEN, sizeof(WifiMsg_t));
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -252,9 +282,11 @@ int main(void)
   xTaskCreate(ButtonTask,  "Button",  STACK_BUTTON,  NULL, PRIO_BUTTON,  &buttonTaskHandle);
   xTaskCreate(MonitorTask, "Monitor", STACK_MONITOR, NULL, PRIO_MONITOR, &monitorTaskHandle);
 
-  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle);
 
+  xTaskCreate(WiFiTask,    "WiFi",    STACK_WIFI,    NULL, PRIO_WIFI,    &wifiTaskHandle);
+  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle);
 
+  configASSERT(i2cMutex && logMutex && stateTimer && alarmBlinkTimer && eventQueue && wifiTxQueue);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -382,6 +414,46 @@ static void MX_I2C2_Init(void)
   /* USER CODE BEGIN I2C2_Init 2 */
 
   /* USER CODE END I2C2_Init 2 */
+
+}
+
+/**
+  * @brief SPI3 Initialization Function
+  * @param None
+  * @retval None
+  */
+static void MX_SPI3_Init(void)
+{
+
+  /* USER CODE BEGIN SPI3_Init 0 */
+
+  /* USER CODE END SPI3_Init 0 */
+
+  /* USER CODE BEGIN SPI3_Init 1 */
+
+  /* USER CODE END SPI3_Init 1 */
+  /* SPI3 parameter configuration*/
+  hspi3.Instance = SPI3;
+  hspi3.Init.Mode = SPI_MODE_MASTER;
+  hspi3.Init.Direction = SPI_DIRECTION_2LINES;
+  hspi3.Init.DataSize = SPI_DATASIZE_4BIT;
+  hspi3.Init.CLKPolarity = SPI_POLARITY_LOW;
+  hspi3.Init.CLKPhase = SPI_PHASE_1EDGE;
+  hspi3.Init.NSS = SPI_NSS_SOFT;
+  hspi3.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+  hspi3.Init.FirstBit = SPI_FIRSTBIT_MSB;
+  hspi3.Init.TIMode = SPI_TIMODE_DISABLE;
+  hspi3.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+  hspi3.Init.CRCPolynomial = 7;
+  hspi3.Init.CRCLength = SPI_CRC_LENGTH_DATASIZE;
+  hspi3.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+  if (HAL_SPI_Init(&hspi3) != HAL_OK)
+  {
+    Error_Handler();
+  }
+  /* USER CODE BEGIN SPI3_Init 2 */
+
+  /* USER CODE END SPI3_Init 2 */
 
 }
 
@@ -683,14 +755,6 @@ static void MX_GPIO_Init(void)
   GPIO_InitStruct.Alternate = GPIO_AF10_OTG_FS;
   HAL_GPIO_Init(GPIOA, &GPIO_InitStruct);
 
-  /*Configure GPIO pins : INTERNAL_SPI3_SCK_Pin INTERNAL_SPI3_MISO_Pin INTERNAL_SPI3_MOSI_Pin */
-  GPIO_InitStruct.Pin = INTERNAL_SPI3_SCK_Pin|INTERNAL_SPI3_MISO_Pin|INTERNAL_SPI3_MOSI_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_VERY_HIGH;
-  GPIO_InitStruct.Alternate = GPIO_AF6_SPI3;
-  HAL_GPIO_Init(GPIOC, &GPIO_InitStruct);
-
   /*Configure GPIO pin : PMOD_SPI2_SCK_Pin */
   GPIO_InitStruct.Pin = PMOD_SPI2_SCK_Pin;
   GPIO_InitStruct.Mode = GPIO_MODE_AF_PP;
@@ -716,6 +780,9 @@ static void MX_GPIO_Init(void)
   HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
 
   /* EXTI interrupt init*/
+  HAL_NVIC_SetPriority(EXTI1_IRQn, 5, 0);
+  HAL_NVIC_EnableIRQ(EXTI1_IRQn);
+
   HAL_NVIC_SetPriority(EXTI4_IRQn, 5, 0);
   HAL_NVIC_EnableIRQ(EXTI4_IRQn);
 
@@ -749,6 +816,9 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 	}
 
 	// PC7 and PE4 are added here in phases 2 and 3
+	if (GPIO_Pin == ISM43362_DRDY_EXTI1_Pin) {
+		SPI_WIFI_ISR();          /* WiFi module has data ready */
+	}
 
 	portYIELD_FROM_ISR(woken); // switch now if a higher-priority take woke
 }
@@ -831,7 +901,9 @@ static void enter_state(State_t s)
       break;
   }
 
-  /* TODO Phase 4: post the state change to wifiTxQueue for the phone */
+  notify_phone("[%lu s] %s: %s\n", (unsigned long)(xTaskGetTickCount() / 1000),
+               state_name(s), state_message(s));
+
   log_printf("[%lu ms] -> %s\n", (unsigned long)xTaskGetTickCount(), state_name(s));
 }
 
@@ -1004,6 +1076,108 @@ static void MonitorTask(void *arg)
                (unsigned)configTOTAL_HEAP_SIZE);
   }
 }
+/* ---------- Queue a notification for WiFiTask (never blocks the caller) ---------- */
+void notify_phone(const char *fmt, ...)
+{
+  WifiMsg_t msg;
+  va_list args;
+
+  va_start(args, fmt);
+  vsnprintf(msg.text, sizeof(msg.text), fmt, args);
+  va_end(args);
+
+  if (xQueueSend(wifiTxQueue, &msg, 0) != pdPASS)
+  {
+    wifiDropped++;
+  }
+}
+
+/* Human-readable text for each state */
+static const char *state_message(State_t s)
+{
+  switch (s)
+  {
+    case ST_IDLE:      return "Box empty and locked";
+    case ST_DELIVERY:  return "Delivery started, chute open";
+    case ST_STORED:    return "Package stored, box locked";
+    case ST_RETRIEVAL: return "Owner verified, box unlocked";
+    case ST_ALARM:     return "ALERT: wrong token, alarm on";
+    default:           return "Unknown state";
+  }
+}
+
+/* ---------- WiFi task: joins the hotspot (Phase 4, step W2) ---------- */
+static void WiFiTask(void *arg)
+{
+  uint8_t mac[6];
+  uint8_t ip[4];
+  (void)arg;
+
+  log_printf("WiFi: initializing module...\n");
+  if (WIFI_Init() != WIFI_STATUS_OK)
+  {
+    log_printf("WiFi: module init FAILED\n");
+    vTaskDelete(NULL);                       /* stop this task only */
+  }
+
+  if (WIFI_GetMAC_Address(mac, sizeof(mac)) == WIFI_STATUS_OK)
+  {
+    log_printf("WiFi: module ready, MAC %02X:%02X:%02X:%02X:%02X:%02X\n",
+               mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+  }
+
+  log_printf("WiFi: joining %s...\n", WIFI_SSID);
+  while (WIFI_Connect(WIFI_SSID, WIFI_PASSWORD, WIFI_ECN_WPA2_PSK) != WIFI_STATUS_OK)
+  {
+    log_printf("WiFi: join failed, retrying in 5 s\n");
+    vTaskDelay(pdMS_TO_TICKS(5000));
+  }
+
+  if (WIFI_GetIP_Address(ip, sizeof(ip)) == WIFI_STATUS_OK)
+  {
+    log_printf("WiFi: connected, IP %d.%d.%d.%d\n", ip[0], ip[1], ip[2], ip[3]);
+  }
+
+  /* ---- Send loop: sleep until a notification arrives, then deliver it ---- */
+  {
+    static const uint8_t serverIp[4] = SERVER_IP;
+    WifiMsg_t msg;
+    uint16_t  sent;
+
+    for (;;)
+    {
+      xQueueReceive(wifiTxQueue, &msg, portMAX_DELAY);
+
+      if (WIFI_OpenClientConnection(0, WIFI_TCP_PROTOCOL, "notify",
+                                    serverIp, SERVER_PORT, 0) != WIFI_STATUS_OK)
+      {
+        log_printf("WiFi: listener not reachable, message dropped\n");
+        wifiDropped++;
+        continue;
+      }
+
+      if (WIFI_SendData(0, (uint8_t *)msg.text, (uint16_t)strlen(msg.text),
+                        &sent, 1000) == WIFI_STATUS_OK)
+      {
+        log_printf("WiFi -> %s", msg.text);
+      }
+      else
+      {
+        log_printf("WiFi: send failed\n");
+        wifiDropped++;
+      }
+
+      WIFI_CloseClientConnection(0);
+    }
+  }
+}
+
+/* ---------- SPI3 interrupt: drives the WiFi driver's SPI transfers ---------- */
+void SPI3_IRQHandler(void)
+{
+  HAL_SPI_IRQHandler(&hspi);
+}
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
