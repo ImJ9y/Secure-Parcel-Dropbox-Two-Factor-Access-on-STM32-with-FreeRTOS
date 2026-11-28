@@ -1,0 +1,8 @@
+
+
+# No Debug File
+Debug/
+
+# No Settings file
+.settings/
+.vscode/
