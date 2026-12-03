@@ -1,0 +1,15 @@
+
+
+# No Debug File
+Debug/
+
+# No Settings file
+.settings/
+.vscode/
+
+
+#No invisible files MacOS
+.DS_Store
+
+# Local WiFi credentials (never commit)
+Core/Inc/wifi_secrets.h

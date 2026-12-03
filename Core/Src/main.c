@@ -32,6 +32,7 @@
 
 #include "wifi.h"
 #include "wifi_secrets.h"
+#include "tofl_driver.h"
 
 #include <stdlib.h>     /* strtol */
 #include <string.h>     /* strncmp, strcmp, strlen */

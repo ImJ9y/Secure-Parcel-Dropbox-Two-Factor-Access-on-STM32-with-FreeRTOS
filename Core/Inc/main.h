@@ -28,9 +28,20 @@ extern "C" {
 
 /* Includes ------------------------------------------------------------------*/
 #include "stm32l4xx_hal.h"
+#include "stm32l475e_iot01.h"
+
+
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
+
+#include "vl53l0x_def.h"
+#include "vl53l0x_api.h"
+#include "vl53l0x_tof.h"
+
+#include <stdio.h>
+#include <string.h>
+#include "stm32l475e_iot01_tsensor.h"
 
 /* USER CODE END Includes */
 
