@@ -53,7 +53,9 @@ typedef enum {
   EV_AUTH_OK,
   EV_AUTH_FAIL,
   EV_TIMEOUT,
-  EV_TEMP
+  EV_TEMP,
+  EV_SCAN_START,    /* delivery scan began: it now owns the timeout   */
+  EV_NO_PACKAGE     /* delivery scan ended without seeing a package   */
 } EventType_t;
 
 typedef struct {
@@ -84,7 +86,7 @@ typedef struct {
 
 /* Stack depths are in WORDS (1 word = 4 bytes) */
 #define STACK_STATE           384
-#define STACK_BUTTON          256
+#define STACK_BUTTON          512
 #define STACK_MONITOR         384
 
 #define PRIO_STATE            (tskIDLE_PRIORITY + 4)
@@ -104,6 +106,19 @@ typedef struct {
 #define PRIO_WIFI             (tskIDLE_PRIORITY + 1)   /* lowest: the driver busy-waits */
 
 #define WIFI_TXQ_LEN          8
+
+/* Delivery scan: 10 of 30 readings (1 per second) below 75 mm = package in */
+#define DELIVERY_SAMPLES      25
+#define DELIVERY_SAMPLE_MS    1000
+#define DELIVERY_HITS_NEEDED  5
+#define DELIVERY_NEAR_MM      75
+
+/* Retrieval gesture code: near -> far -> near within 60 s */
+#define RETRIEVAL_WINDOW_MS   60000
+#define RETRIEVAL_SAMPLE_MS   250
+#define CODE_NEAR_MM          75
+#define CODE_FAR_MIN_MM       150
+#define CODE_FAR_MAX_MM       300
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -131,6 +146,11 @@ const osThreadAttr_t defaultTask_attributes = {
 TaskHandle_t      stateTaskHandle   = NULL;
 TaskHandle_t      buttonTaskHandle  = NULL;
 TaskHandle_t      monitorTaskHandle = NULL;
+
+/* Sensor Based Tasks */
+TaskHandle_t      deliveryTaskHandle = NULL;
+// TaskHandle_t      packagePresentTaskHandle = NULL;
+TaskHandle_t      packageRetrievalTaskHandle = NULL;
 
 QueueHandle_t     eventQueue        = NULL;
 SemaphoreHandle_t i2cMutex          = NULL;  /* I2C2: VL53L0X, HTS221, M24SR */
@@ -176,6 +196,12 @@ static void WiFiTask(void *arg);
 
 void notify_phone(const char *fmt, ...);
 static const char *state_message(State_t s);
+
+/* Sensor scans (run in ButtonTask context) */
+static uint16_t tof_read_mm(void);
+static void DeliveryTask(void);
+static void PackageRetrievalTask(void);
+
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -228,6 +254,12 @@ int main(void)
   MX_I2C2_Init();
   MX_USART1_UART_Init();
   MX_TIM2_Init();
+
+  // Initialize the VL53L0X ToF sensor (re-inits I2C2 through the BSP handle)
+  PROXIMITY_Init();
+  printf("ToF sensor: %s\n", PROXIMITY_IsPresent() ? "ready" : "NOT FOUND");
+
+
   /* USER CODE BEGIN 2 */
   /* Start the lock PWM on LED1 (PA5, TIM2_CH1). Pulse 1000 = closed. */
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
@@ -950,7 +982,9 @@ static void StateTask(void *arg)
 
       case ST_DELIVERY:
         if (ev.type == EV_PACKAGE_PRESENT)         enter_state(ST_STORED);
-        else if (ev.type == EV_TIMEOUT)            enter_state(ST_IDLE);
+        else if (ev.type == EV_SCAN_START)         xTimerStop(stateTimer, 0);
+        else if ((ev.type == EV_TIMEOUT) ||
+                 (ev.type == EV_NO_PACKAGE))       enter_state(ST_IDLE);
         break;
 
       case ST_STORED:
@@ -1016,21 +1050,15 @@ static void ButtonTask(void *arg)
           break;
 
         case ST_DELIVERY:
-          log_printf("SIM: package placed\n");
-          post_event(EV_PACKAGE_PRESENT, 0);
+          // (void)longPress;
+          log_printf("Button: expecting package...\n");
+          DeliveryTask();                    /* blocks up to 30 s */
+          xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);   /* drop presses made during the scan */
           break;
 
         case ST_STORED:
-          if (longPress)
-          {
-            log_printf("SIM: wrong token\n");
-            post_event(EV_AUTH_FAIL, 0);
-          }
-          else
-          {
-            log_printf("SIM: valid token\n");
-            post_event(EV_AUTH_OK, 0);
-          }
+          PackageRetrievalTask();            /* blocks up to 60 s */
+          xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);
           break;
 
         case ST_RETRIEVAL:
@@ -1177,6 +1205,126 @@ void SPI3_IRQHandler(void)
 {
   HAL_SPI_IRQHandler(&hspi);
 }
+
+
+/* ---------- ToF read shared by both scans ----------
+ * I2C2 is shared (VL53L0X, HTS221, M24SR), so the read holds i2cMutex.
+ * Returns PROXIMITY_INVALID if the bus is busy or the measurement failed. */
+static uint16_t tof_read_mm(void)
+{
+  uint16_t mm = PROXIMITY_INVALID;
+
+  if (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(100)) != pdTRUE)
+  {
+    log_printf("ToF: I2C bus busy, reading skipped\n");
+    return PROXIMITY_INVALID;
+  }
+
+  mm = PROXIMITY_GetDistance();
+  xSemaphoreGive(i2cMutex);
+
+  if (mm == PROXIMITY_INVALID)
+  {
+    log_printf("ToF: read failed (present %u, api error %d)\n",
+               PROXIMITY_IsPresent(), PROXIMITY_GetLastError());
+  }
+  return mm;
+}
+
+/* ---------- Delivery scan ----------
+ * Runs in ButtonTask context after a button press in DELIVERY (which is only
+ * reachable from IDLE). Takes one ToF reading per second for up to 30 s.
+ * 10 readings below DELIVERY_NEAR_MM (need not be consecutive) = package is in
+ * -> EV_PACKAGE_PRESENT (to STORED). Otherwise EV_NO_PACKAGE (back to IDLE). */
+static void DeliveryTask(void)
+{
+  uint32_t   hits = 0;
+  TickType_t lastWake;
+
+  /* The scan now owns the delivery timeout: stop the 30 s state timer */
+  post_event(EV_SCAN_START, 0);
+  log_printf("Delivery scan: %d readings, need %d below %d mm\n",
+             DELIVERY_SAMPLES, DELIVERY_HITS_NEEDED, DELIVERY_NEAR_MM);
+
+  lastWake = xTaskGetTickCount();
+  for (uint32_t i = 0; i < DELIVERY_SAMPLES; i++)
+  {
+    if (currentState != ST_DELIVERY)
+    {
+      return;                                /* state left under us: abandon */
+    }
+
+    uint16_t mm = tof_read_mm();
+    if (mm < DELIVERY_NEAR_MM)
+    {
+      hits++;
+    }
+    log_printf("Delivery scan %2lu/%d: %u mm (hits %lu/%d)\n",
+               (unsigned long)(i + 1), DELIVERY_SAMPLES, mm,
+               (unsigned long)hits, DELIVERY_HITS_NEEDED);
+
+    if (hits >= DELIVERY_HITS_NEEDED)
+    {
+      log_printf("Package detected\n");
+      post_event(EV_PACKAGE_PRESENT, 0);
+      return;
+    }
+
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(DELIVERY_SAMPLE_MS));
+  }
+
+  log_printf("No package detected\n");
+  post_event(EV_NO_PACKAGE, 0);
+}
+
+/* ---------- Retrieval (gesture code) scan ----------
+ * Runs in ButtonTask context after a button press in STORED. Within
+ * RETRIEVAL_WINDOW_MS the owner must produce, in this order:
+ *   1. a reading below CODE_NEAR_MM            (hand close)
+ *   2. a reading in (CODE_FAR_MIN_MM, CODE_FAR_MAX_MM)  (hand pulled back)
+ *   3. a reading below CODE_NEAR_MM            (hand close again)
+ * Readings in between that don't match the current step are ignored; each
+ * step only becomes reachable once the previous one has been seen.
+ * Success -> EV_AUTH_OK (RETRIEVAL). Window expires -> EV_AUTH_FAIL (ALARM). */
+static void PackageRetrievalTask(void)
+{
+  uint32_t   step = 0;                       /* steps completed, 0..3 */
+  TickType_t start = xTaskGetTickCount();
+  TickType_t lastWake = start;
+
+  log_printf("Code scan: near / far / near within %d s\n", RETRIEVAL_WINDOW_MS / 1000);
+
+  while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(RETRIEVAL_WINDOW_MS))
+  {
+    if (currentState != ST_STORED)
+    {
+      return;
+    }
+
+    uint16_t mm = tof_read_mm();
+    BaseType_t near = (mm < CODE_NEAR_MM);
+    BaseType_t far  = (mm > CODE_FAR_MIN_MM) && (mm < CODE_FAR_MAX_MM);
+
+    if (((step == 0) && near) || ((step == 1) && far) || ((step == 2) && near))
+    {
+      step++;
+      log_printf("Code step %lu/3 OK (%u mm)\n", (unsigned long)step, mm);
+    }
+
+    if (step == 3)
+    {
+      log_printf("Code sequence accepted\n");
+      post_event(EV_AUTH_OK, 0);
+      return;
+    }
+
+    vTaskDelayUntil(&lastWake, pdMS_TO_TICKS(RETRIEVAL_SAMPLE_MS));
+  }
+
+  log_printf("Code sequence timed out at step %lu/3\n", (unsigned long)step);
+  post_event(EV_AUTH_FAIL, 0);
+}
+
 
 /* USER CODE END 4 */
 

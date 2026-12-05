@@ -78,13 +78,38 @@ static void PROXIMITY_MspInit(void)
 
 /**
   * @brief  Get distance from VL53L0X proximity sensor.
-  * @retval Distance in mm
+  * @retval Distance in mm, or PROXIMITY_INVALID if the sensor is missing or
+  *         the I2C/API call failed.
+  *
+  * Like ST's Proximity example, the distance is returned even when RangeStatus
+  * is non-zero (sigma/signal limit, out of range). Out of range reads ~8190 mm,
+  * so it is still "far"; rejecting those made every reading look invalid.
   */
+static int8_t  lastApiError    = 0;
+static uint8_t lastRangeStatus = 0;
+
 uint16_t PROXIMITY_GetDistance(void)
 {
   VL53L0X_RangingMeasurementData_t RangingMeasurementData;
 
-  VL53L0X_PerformSingleRangingMeasurement(&Dev, &RangingMeasurementData);
+  if (!Dev.Present)
+  {
+    lastApiError = VL53L0X_ERROR_CONTROL_INTERFACE;
+    return PROXIMITY_INVALID;
+  }
+
+  memset(&RangingMeasurementData, 0, sizeof(RangingMeasurementData));
+  lastApiError    = VL53L0X_PerformSingleRangingMeasurement(&Dev, &RangingMeasurementData);
+  lastRangeStatus = RangingMeasurementData.RangeStatus;
+
+  if (lastApiError != VL53L0X_ERROR_NONE)
+  {
+    return PROXIMITY_INVALID;
+  }
 
   return RangingMeasurementData.RangeMilliMeter;
 }
+
+uint8_t PROXIMITY_IsPresent(void)            { return Dev.Present; }
+int8_t  PROXIMITY_GetLastError(void)         { return lastApiError; }
+uint8_t PROXIMITY_GetLastRangeStatus(void)   { return lastRangeStatus; }
