@@ -34,6 +34,7 @@
 #include "wifi_secrets.h"
 #include "tofl_driver.h"
 #include "nfc.h"
+#include "watchdog.h"
 
 #include <stdlib.h>     /* strtol */
 #include <string.h>     /* strncmp, strcmp, strlen */
@@ -99,6 +100,7 @@ typedef struct {
 #define PRIO_STATE            (tskIDLE_PRIORITY + 4)
 #define PRIO_BUTTON           (tskIDLE_PRIORITY + 3)
 #define PRIO_MONITOR          (tskIDLE_PRIORITY + 1)
+#define MONITOR_PERIOD_MS     60000   /* was 10 s; fewer wake-ups */
 
 /* Lock / servo pulse widths on TIM2 (1 count = 1 us, period 20 ms) */
 #define LOCK_CLOSED_US        1000    /* 1 ms pulse: locked */
@@ -211,6 +213,10 @@ extern volatile uint32_t sleepCount;   /* counted in freertos.c */
 TaskHandle_t      envTaskHandle  = NULL;
 static volatile uint8_t heaterOn = 0;   /* written by EnvTask only */
 static uint8_t    tempSensorOk   = 0;
+
+#if WDT_TEST_COMMAND
+static volatile uint8_t wdtTestHang = 0;   /* set by the "HANG" phone command */
+#endif
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -288,7 +294,7 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+  wdt_capture_reset_cause();   /* read why we (re)started before anything clears it */
   /* USER CODE END Init */
 
   /* Configure the system clock */
@@ -310,6 +316,8 @@ int main(void)
 
 
   /* USER CODE BEGIN 2 */
+  printf("Reset cause: %s\n", wdt_reset_cause());
+
   /* Start the lock PWM on LED1 (PA5, TIM2_CH1). Pulse 1000 = closed. */
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
 
@@ -369,9 +377,10 @@ int main(void)
   xTaskCreate(WiFiTask,    "WiFi",    STACK_WIFI,    NULL, PRIO_WIFI,    &wifiTaskHandle);
   xTaskCreate(EnvTask,     "Env",     STACK_ENV,     NULL, PRIO_ENV,     &envTaskHandle);
   xTaskCreate(NfcTask,     "NFC",     STACK_NFC,     NULL, PRIO_NFC,     &nfcTaskHandle);
+  xTaskCreate(WatchdogTask, "WDT",    STACK_WDT,     NULL, PRIO_WDT,     &wdtTaskHandle);
 
   configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle &&
-               envTaskHandle && nfcTaskHandle);
+               envTaskHandle && nfcTaskHandle && wdtTaskHandle);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -1038,7 +1047,10 @@ static void StateTask(void *arg)
 
   for (;;)
   {
-    if (xQueueReceive(eventQueue, &ev, portMAX_DELAY) != pdPASS)
+    wdt_wait(WDT_STATE);                       /* idle until an event arrives */
+    BaseType_t got = xQueueReceive(eventQueue, &ev, portMAX_DELAY);
+    wdt_kick(WDT_STATE);
+    if (got != pdPASS)
     {
       continue;
     }
@@ -1092,7 +1104,9 @@ static void ButtonTask(void *arg)
   for (;;)
   {
     /* Sleep until the ISR sets a bit; clear all bits on exit */
+    wdt_wait(WDT_BUTTON);
     xTaskNotifyWait(0, 0xFFFFFFFFUL, &bits, portMAX_DELAY);
+    wdt_kick(WDT_BUTTON);
 
     /* NFC password accepted (from NfcTask): start the gesture scan */
     if (bits & FLAG_NFC_AUTH)
@@ -1164,8 +1178,7 @@ static void ButtonTask(void *arg)
   }
 }
 
-/* ---------- Debug monitor: stack and heap use every 10 s (Requirement 7) ----------
- * This periodic wake-up costs power; Phase 6 lengthens or removes it. */
+/* ---------- Debug monitor: stack and heap use every 60 s (Requirement 7) ---------- */
 static void MonitorTask(void *arg)
 {
   (void)arg;
@@ -1174,7 +1187,9 @@ static void MonitorTask(void *arg)
 
   for (;;)
   {
-    vTaskDelay(pdMS_TO_TICKS(10000));
+    wdt_wait(WDT_MONITOR);
+    vTaskDelay(pdMS_TO_TICKS(MONITOR_PERIOD_MS));
+    wdt_kick(WDT_MONITOR);
 
     log_printf("--- %lu ms | state %s | dropped events %lu ---\n",
                (unsigned long)xTaskGetTickCount(),
@@ -1192,18 +1207,27 @@ static void MonitorTask(void *arg)
                (unsigned)xPortGetMinimumEverFreeHeapSize(),
                (unsigned)configTOTAL_HEAP_SIZE);
 
-    log_printf("WiFi: stack free %lu bytes, dropped notifications %lu\n",
-               (unsigned long)(uxTaskGetStackHighWaterMark(wifiTaskHandle) * sizeof(StackType_t)),
-               (unsigned long)wifiDropped);
+    if (wifiTaskHandle != NULL)
+    {
+      log_printf("WiFi: stack free %lu bytes, dropped notifications %lu\n",
+                 (unsigned long)(uxTaskGetStackHighWaterMark(wifiTaskHandle) * sizeof(StackType_t)),
+                 (unsigned long)wifiDropped);
+    }
 
     uint32_t s = sleepCount;      /* inside the loop, after the other prints */
-    log_printf("Sleep entries in last 10 s: %lu\n", (unsigned long)(s - lastSleeps));
+    log_printf("Sleep entries in last %d s: %lu\n", MONITOR_PERIOD_MS / 1000,
+               (unsigned long)(s - lastSleeps));
     lastSleeps = s;
 
     log_printf("Env: stack free %lu bytes\n",
                (unsigned long)(uxTaskGetStackHighWaterMark(envTaskHandle) * sizeof(StackType_t)));
-    log_printf("NFC: stack free %lu bytes\n",
-               (unsigned long)(uxTaskGetStackHighWaterMark(nfcTaskHandle) * sizeof(StackType_t)));
+    if (nfcTaskHandle != NULL)
+    {
+      log_printf("NFC: stack free %lu bytes\n",
+                 (unsigned long)(uxTaskGetStackHighWaterMark(nfcTaskHandle) * sizeof(StackType_t)));
+    }
+    log_printf("WDT: stack free %lu bytes\n",
+               (unsigned long)(uxTaskGetStackHighWaterMark(wdtTaskHandle) * sizeof(StackType_t)));
   }
 }
 /* ---------- Queue a notification for WiFiTask (never blocks the caller) ---------- */
@@ -1281,6 +1305,23 @@ static void handle_command(char *cmd)
     format_checkin(line, sizeof(line));
     notify_phone("%s", line);
   }
+#if WDT_TEST_COMMAND
+  else if (strcmp(cmd, "HANG") == 0)
+  {
+    /* after a reset the box starts in IDLE, so only test when it's empty */
+    if (currentState != ST_IDLE)
+    {
+      notify_phone("HANG refused: only allowed in IDLE (box empty)\n");
+    }
+    else
+    {
+      /* Env limit 15 s + supervisor check 2 s + IWDG 8 s */
+      notify_phone("Watchdog test: Env task will hang, reset in ~25 s\n");
+      wdtTestHang = 1;
+      xTaskNotifyGive(envTaskHandle);    /* wake it now instead of in 30 s */
+    }
+  }
+#endif
   else
   {
     notify_phone("Unknown command. Use SET <n> or STATUS\n");
@@ -1299,6 +1340,7 @@ static int wifi_exchange(const char *text, char *rx, uint16_t rxMax, uint16_t *r
 
   for (int attempt = 1; attempt <= WIFI_RETRIES; attempt++)
   {
+    wdt_kick(WDT_WIFI);                      /* each attempt may block up to 30 s */
     if (WIFI_OpenClientConnection(0, WIFI_TCP_PROTOCOL, "notify",
                                   serverIp, SERVER_PORT, 0) != WIFI_STATUS_OK)
     {
@@ -1343,11 +1385,15 @@ static void WiFiTask(void *arg)
   {
     int attempt = 0;
 
+    wdt_kick(WDT_WIFI);
     while (WIFI_Init() != WIFI_STATUS_OK)    /* each call resets the module */
     {
+      wdt_kick(WDT_WIFI);
       if (attempt >= WIFI_INIT_RETRY)
       {
         log_printf("WiFi: module init FAILED after %d retries\n", WIFI_INIT_RETRY);
+        wdt_stop(WDT_WIFI);                  /* no module: don't reset over it */
+        wifiTaskHandle = NULL;               /* MonitorTask skips a deleted task */
         vTaskDelete(NULL);                   /* stop this task only */
       }
       attempt++;
@@ -1364,15 +1410,22 @@ static void WiFiTask(void *arg)
   }
 
   log_printf("WiFi: joining %s...\n", WIFI_SSID);
+  wdt_kick(WDT_WIFI);
   while (WIFI_Connect(WIFI_SSID, WIFI_PASSWORD, WIFI_ECN_WPA2_PSK) != WIFI_STATUS_OK)
   {
     log_printf("WiFi: join failed, retrying in 5 s\n");
     vTaskDelay(pdMS_TO_TICKS(5000));
+    wdt_kick(WDT_WIFI);                      /* hotspot off is not a hang: keep retrying */
   }
 
   if (WIFI_GetIP_Address(ip, sizeof(ip)) == WIFI_STATUS_OK)
   {
     log_printf("WiFi: connected, IP %d.%d.%d.%d\n", ip[0], ip[1], ip[2], ip[3]);
+  }
+
+  if (wdt_reset_was_watchdog())
+  {
+    notify_phone("Box restarted by the watchdog (a task was stuck)\n");
   }
 
   /* ---- Main loop: send each notification; every 30 s of quiet, check in ---- */
@@ -1389,7 +1442,10 @@ static void WiFiTask(void *arg)
                         ? pdMS_TO_TICKS(CHECKIN_FAST_MS)
                         : pdMS_TO_TICKS(CHECKIN_MS);
 
-      if (xQueueReceive(wifiTxQueue, &msg, wait) != pdPASS)
+      wdt_wait(WDT_WIFI);
+      BaseType_t got = xQueueReceive(wifiTxQueue, &msg, wait);
+      wdt_kick(WDT_WIFI);
+      if (got != pdPASS)
       {
         format_checkin(msg.text, sizeof(msg.text));   /* quiet: status line */
       }
@@ -1423,6 +1479,17 @@ static void EnvTask(void *arg)
 
   for (;;)
   {
+#if WDT_TEST_COMMAND
+    if (wdtTestHang)
+    {
+      /* watchdog demo: act like a task stuck on a dead sensor */
+      log_printf("Env: simulating a stuck sensor (watchdog test)\n");
+      for (;;)
+      {
+      }
+    }
+#endif
+
     /* 1. Read the sensor; the I2C bus is shared with ToF and NFC */
     if (tempSensorOk && (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_WAIT_MS)) == pdTRUE))
     {
@@ -1462,7 +1529,9 @@ static void EnvTask(void *arg)
     }
 
     /* 4. Sleep 30 s, or wake at once when the phone changes the setpoint */
+    wdt_wait(WDT_ENV);
     ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ENV_PERIOD_MS));
+    wdt_kick(WDT_ENV);
   }
 }
 
@@ -1509,6 +1578,7 @@ static void DeliveryTask(void)
   lastWake = xTaskGetTickCount();
   for (uint32_t i = 0; i < DELIVERY_SAMPLES; i++)
   {
+    wdt_kick(WDT_BUTTON);                    /* the scan runs in ButtonTask */
     if (currentState != ST_DELIVERY)
     {
       return;                                /* state left under us: abandon */
@@ -1557,6 +1627,7 @@ static void PackageRetrievalTask(void)
 
   while ((xTaskGetTickCount() - start) < pdMS_TO_TICKS(RETRIEVAL_WINDOW_MS))
   {
+    wdt_kick(WDT_BUTTON);                    /* the scan runs in ButtonTask */
     if (currentState != ST_STORED)
     {
       return;

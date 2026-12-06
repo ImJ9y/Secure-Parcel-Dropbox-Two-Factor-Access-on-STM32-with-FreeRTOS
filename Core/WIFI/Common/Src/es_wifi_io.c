@@ -25,6 +25,11 @@
 #include "es_wifi_conf.h"
 #include <core_cm4.h>
 
+/* wait for the data-ready interrupt instead of spinning (lets the CPU sleep) */
+#include "FreeRTOS.h"
+#include "task.h"
+static TaskHandle_t volatile cmddata_waiter = NULL;
+
 /* Private define ------------------------------------------------------------*/
 #define MIN(a, b)  ((a) < (b) ? (a) : (b))
 /* Private typedef -----------------------------------------------------------*/
@@ -280,6 +285,28 @@ static int wait_cmddata_rdy_rising_event(int timeout)
 #ifdef SEM_WAIT
    return SEM_WAIT(cmddata_rdy_rising_sem, timeout);
 #else
+  if (xTaskGetSchedulerState() == taskSCHEDULER_RUNNING)
+  {
+    /* RTOS tick here: HAL_GetTick() stops while the CPU sleeps */
+    TickType_t start = xTaskGetTickCount();
+    TickType_t limit = pdMS_TO_TICKS(timeout);
+
+    cmddata_waiter = xTaskGetCurrentTaskHandle();   /* set before the check */
+    while (cmddata_rdy_rising_event == 1)
+    {
+      TickType_t spent = xTaskGetTickCount() - start;
+      if (spent >= limit)
+      {
+        cmddata_waiter = NULL;
+        return -1;
+      }
+      ulTaskNotifyTake(pdTRUE, limit - spent);       /* sleep until SPI_WIFI_ISR */
+    }
+    cmddata_waiter = NULL;
+    return 0;
+  }
+
+  /* before the scheduler starts: original busy wait */
   int tickstart = HAL_GetTick();
   while (cmddata_rdy_rising_event == 1)
   {
@@ -515,6 +542,14 @@ void    SPI_WIFI_ISR(void)
    {
      SEM_SIGNAL(cmddata_rdy_rising_sem);
      cmddata_rdy_rising_event = 0;
+
+     TaskHandle_t waiter = cmddata_waiter;
+     if (waiter != NULL)
+     {
+       BaseType_t woken = pdFALSE;
+       vTaskNotifyGiveFromISR(waiter, &woken);  /* wake the blocked WiFi task */
+       portYIELD_FROM_ISR(woken);
+     }
    }
 }
 

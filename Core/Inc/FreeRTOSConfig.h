@@ -171,6 +171,9 @@ standard names. */
 
 /* USER CODE BEGIN Defines */
 /* Section where parameter definitions can be added (for instance, to override default ones in FreeRTOS.h) */
+
+/* SysTick from HCLK/8: longest tickless sleep goes from 0.21 s to 1.68 s */
+#define configSYSTICK_CLOCK_HZ                   ( SystemCoreClock / 8U )
 /* USER CODE END Defines */
 
 #if defined(__ICCARM__) || defined(__CC_ARM) || defined(__GNUC__)

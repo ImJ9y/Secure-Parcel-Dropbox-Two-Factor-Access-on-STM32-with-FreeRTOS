@@ -34,6 +34,9 @@
 #include "stm32l475e_iot01.h"   /* M24SR_I2C_ADDR */
 #include "m24sr_wrapper.h"      /* NFC_TT4_* and M24SR_* */
 #include "nfc.h"
+#include "watchdog.h"           /* wdt_kick / wdt_wait / wdt_stop */
+
+extern TaskHandle_t nfcTaskHandle;   /* main.c */
 
 /* ---------- Timing ---------- */
 #define NFC_START_DELAY_MS    500     /* let the other tasks start first           */
@@ -317,6 +320,7 @@ static void nfc_wait_rf_release(void)
       log_printf("NFC: RF session still open, trying to read anyway\n");
       return;
     }
+    wdt_kick(WDT_NFC);                        /* waiting up to 30 s here is normal */
     vTaskDelay(pdMS_TO_TICKS(NFC_POLL_MS));
   }
 }
@@ -389,6 +393,7 @@ void NfcTask(void *arg)
 
   for (int attempt = 0; (attempt <= NFC_INIT_RETRY) && !ok; attempt++)
   {
+    wdt_kick(WDT_NFC);
     if (attempt > 0)
     {
       log_printf("NFC: init failed, retry %d/%d in %d ms\n",
@@ -407,6 +412,8 @@ void NfcTask(void *arg)
   if (!ok)
   {
     log_printf("NFC: init FAILED after %d retries\n", NFC_INIT_RETRY);
+    wdt_stop(WDT_NFC);                        /* no tag: don't reset over it */
+    nfcTaskHandle = NULL;                     /* ISR and MonitorTask skip it */
     vTaskDelete(NULL);                        /* stop this task only */
   }
 
@@ -418,7 +425,9 @@ void NfcTask(void *arg)
     NfcResult_t result = NFC_TAG_ERROR;
 
     /* Sleep until the GPO interrupt reports an RF session */
+    wdt_wait(WDT_NFC);
     xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, portMAX_DELAY);
+    wdt_kick(WDT_NFC);
     log_printf("NFC: phone detected\n");
 
     for (int tryNo = 0; (tryNo < NFC_READ_TRIES) && (result == NFC_TAG_ERROR); tryNo++)
