@@ -36,6 +36,9 @@
 
 #include <stdlib.h>     /* strtol */
 #include <string.h>     /* strncmp, strcmp, strlen */
+
+
+#include "stm32l475e_iot01_tsensor.h"   /* BSP driver for the HTS221 */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -121,6 +124,12 @@ typedef struct {
 
 #define WIFI_RETRIES          2       /* attempts per message */
 #define WIFI_SETTLE_MS        100     /* pause after closing a connection */
+
+#define STACK_ENV             256     /* words */
+#define PRIO_ENV              (tskIDLE_PRIORITY + 1)
+#define ENV_PERIOD_MS         30000   /* read every 30 s, as in the proposal */
+#define HEATER_BAND_TENTHS    5       /* hysteresis: +-0.5 C around the setpoint */
+#define I2C_WAIT_MS           100     /* give up on the bus after 100 ms */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -169,6 +178,12 @@ static volatile uint32_t wifiDropped = 0;
 /* Interface with EnvTask (Phase 2): each variable has exactly one writer */
 volatile int32_t  tempTenthsC = TEMP_PLACEHOLDER_TENTHS;  /* written by EnvTask   */
 volatile int32_t  setpointC   = SETPOINT_DEFAULT_C;       /* written by WiFiTask  */
+
+extern volatile uint32_t sleepCount;   /* counted in freertos.c */
+
+TaskHandle_t      envTaskHandle  = NULL;
+static volatile uint8_t heaterOn = 0;   /* written by EnvTask only */
+static uint8_t    tempSensorOk   = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -201,6 +216,9 @@ static const char *state_message(State_t s);
 static void format_checkin(char *buf, size_t len);
 static void handle_command(char *cmd);
 static int  wifi_exchange(const char *text, char *rx, uint16_t rxMax, uint16_t *rxLen);
+
+static void EnvTask(void *arg);
+static void led2_idle_level(void);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -256,6 +274,10 @@ int main(void)
   /* USER CODE BEGIN 2 */
   /* Start the lock PWM on LED1 (PA5, TIM2_CH1). Pulse 1000 = closed. */
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
+
+  /* HTS221 on I2C2 via the BSP: 1 Hz continuous conversion */
+  tempSensorOk = (BSP_TSENSOR_Init() == TSENSOR_OK);
+  printf("HTS221 init %s\n", tempSensorOk ? "OK" : "FAILED");
   /* USER CODE END 2 */
 
   /* Init scheduler */
@@ -307,8 +329,9 @@ int main(void)
   xTaskCreate(ButtonTask,  "Button",  STACK_BUTTON,  NULL, PRIO_BUTTON,  &buttonTaskHandle);
   xTaskCreate(MonitorTask, "Monitor", STACK_MONITOR, NULL, PRIO_MONITOR, &monitorTaskHandle);
   xTaskCreate(WiFiTask,    "WiFi",    STACK_WIFI,    NULL, PRIO_WIFI,    &wifiTaskHandle);
+  xTaskCreate(EnvTask,     "Env",     STACK_ENV,     NULL, PRIO_ENV,     &envTaskHandle);
 
-  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle);
+  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle && envTaskHandle);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -871,8 +894,8 @@ static void AlarmBlinkCallback(TimerHandle_t t)
   (void)t;
   if (currentState != ST_ALARM)
   {
-    /* A blink that fired just as the alarm ended: make sure LED2 ends off */
-    HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+    /* A blink that fired just as the alarm ended: LED2 goes back to the heater */
+    led2_idle_level();
     return;
   }
   HAL_GPIO_TogglePin(LED2_GPIO_Port, LED2_Pin);
@@ -890,7 +913,7 @@ static void enter_state(State_t s)
 
   /* Leaving any state turns the alarm off */
   xTimerStop(alarmBlinkTimer, 0);
-  HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_RESET);
+  led2_idle_level();          /* alarm over: LED2 shows the heater again */
 
   switch (s)
   {
@@ -1077,6 +1100,8 @@ static void MonitorTask(void *arg)
 {
   (void)arg;
 
+  uint32_t lastSleeps = 0;          /* above for (;;) */
+
   for (;;)
   {
     vTaskDelay(pdMS_TO_TICKS(10000));
@@ -1100,6 +1125,13 @@ static void MonitorTask(void *arg)
     log_printf("WiFi: stack free %lu bytes, dropped notifications %lu\n",
                (unsigned long)(uxTaskGetStackHighWaterMark(wifiTaskHandle) * sizeof(StackType_t)),
                (unsigned long)wifiDropped);
+
+    uint32_t s = sleepCount;      /* inside the loop, after the other prints */
+    log_printf("Sleep entries in last 10 s: %lu\n", (unsigned long)(s - lastSleeps));
+    lastSleeps = s;
+
+    log_printf("Env: stack free %lu bytes\n",
+               (unsigned long)(uxTaskGetStackHighWaterMark(envTaskHandle) * sizeof(StackType_t)));
   }
 }
 /* ---------- Queue a notification for WiFiTask (never blocks the caller) ---------- */
@@ -1139,9 +1171,9 @@ static void format_checkin(char *buf, size_t len)
   const char *sign = (t < 0) ? "-" : "";
   if (t < 0) t = -t;
 
-  snprintf(buf, len, "[%lu s] %s, TEMP %s%ld.%ld C, setpoint %ld C\n",
+  snprintf(buf, len, "[%lu s] %s, TEMP %s%ld.%ld C, set %ld C, heater %s\n",
            (unsigned long)(xTaskGetTickCount() / 1000), state_name(currentState),
-           sign, (long)(t / 10), (long)(t % 10), (long)setpointC);
+           sign, (long)(t / 10), (long)(t % 10), (long)setpointC, heaterOn ? "ON" : "OFF");
 }
 
 /* ---------- Commands from the phone: SET <n>, STATUS ---------- */
@@ -1163,6 +1195,7 @@ static void handle_command(char *cmd)
     if ((end != cmd + 4) && (value >= SETPOINT_MIN_C) && (value <= SETPOINT_MAX_C))
     {
       setpointC = (int32_t)value;
+      xTaskNotifyGive(envTaskHandle);    /* re-check the heater now, not in 30 s */
       notify_phone("Setpoint set to %ld C\n", value);
     }
     else
@@ -1291,6 +1324,62 @@ static void WiFiTask(void *arg)
 void SPI3_IRQHandler(void)
 {
   HAL_SPI_IRQHandler(&hspi);
+}
+
+/* LED2 when no alarm is running: shows the simulated heater */
+static void led2_idle_level(void)
+{
+  HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, heaterOn ? GPIO_PIN_SET : GPIO_PIN_RESET);
+}
+
+/* ---------- Env task: read the HTS221, hold the setpoint with a simulated heater ---------- */
+static void EnvTask(void *arg)
+{
+  (void)arg;
+
+  for (;;)
+  {
+    /* 1. Read the sensor; the I2C bus is shared with ToF and NFC */
+    if (tempSensorOk && (xSemaphoreTake(i2cMutex, pdMS_TO_TICKS(I2C_WAIT_MS)) == pdTRUE))
+    {
+      float c = BSP_TSENSOR_ReadTemp();
+      xSemaphoreGive(i2cMutex);
+
+      if ((c > -40.0f) && (c < 120.0f))        /* HTS221 range: reject bus garbage */
+      {
+        tempTenthsC = (int32_t)(c * 10.0f + ((c >= 0.0f) ? 0.5f : -0.5f));
+      }
+      else
+      {
+        log_printf("Env: bad reading, kept last value\n");
+      }
+    }
+    else
+    {
+      log_printf("Env: I2C busy or sensor missing, skipped\n");
+    }
+
+    /* 2. Heater with hysteresis: on below setpoint-0.5 C, off above setpoint+0.5 C */
+    int32_t target = setpointC * 10;
+    uint8_t was = heaterOn;
+    if (tempTenthsC < target - HEATER_BAND_TENTHS)      heaterOn = 1;
+    else if (tempTenthsC > target + HEATER_BAND_TENTHS) heaterOn = 0;
+
+    if (currentState != ST_ALARM) led2_idle_level();   /* the alarm blink owns LED2 */
+
+    /* 3. Report */
+    int32_t t = tempTenthsC, a = (t < 0) ? -t : t;
+    log_printf("Env: %s%ld.%ld C, setpoint %ld C, heater %s\n", (t < 0) ? "-" : "",
+               (long)(a / 10), (long)(a % 10), (long)setpointC, heaterOn ? "ON" : "OFF");
+    if (heaterOn != was)
+    {
+      notify_phone("Heater %s at %s%ld.%ld C (setpoint %ld C)\n", heaterOn ? "ON" : "OFF",
+                   (t < 0) ? "-" : "", (long)(a / 10), (long)(a % 10), (long)setpointC);
+    }
+
+    /* 4. Sleep 30 s, or wake at once when the phone changes the setpoint */
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(ENV_PERIOD_MS));
+  }
 }
 
 /* USER CODE END 4 */
