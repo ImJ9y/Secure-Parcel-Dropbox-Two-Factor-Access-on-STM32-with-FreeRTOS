@@ -51,7 +51,10 @@
 #define M24SR_I2C_GPO_INTERRUPT 2 /* allow to use GPO interrupt as I2C synchronization */ 
 /* The maximum size of a NDEF will be 64kBits with M24SR64 */
 /* if smaller memory used update this define to save space */
-#define M24SR_I2C_GPO_MODE            M24SR_I2C_GPO_INTERRUPT
+/* POLLING: the GPO pin is used to signal RF sessions to NfcTask (nfc.c).
+   INTERRUPT mode would make the driver wait for M24SR_GPO_Callback(),
+   which this project does not call, and hang on the first command. */
+#define M24SR_I2C_GPO_MODE            M24SR_I2C_GPO_POLLING
   
 /**
   * @}

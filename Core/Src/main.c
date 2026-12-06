@@ -33,6 +33,7 @@
 #include "wifi.h"
 #include "wifi_secrets.h"
 #include "tofl_driver.h"
+#include "nfc.h"
 
 #include <stdlib.h>     /* strtol */
 #include <string.h>     /* strncmp, strcmp, strlen */
@@ -76,7 +77,8 @@ typedef struct {
 /* Task notification bits: the native FreeRTOS form of thread flags */
 #define FLAG_BUTTON           (1UL << 0)
 #define FLAG_TOF              (1UL << 1)
-#define FLAG_NFC              (1UL << 2)
+#define FLAG_NFC              (1UL << 2)   /* GPO ISR -> NfcTask: phone tapped     */
+#define FLAG_NFC_AUTH         (1UL << 3)   /* NfcTask -> ButtonTask: password OK   */
 
 #define EVENT_QUEUE_LEN       16
 #define DEBOUNCE_MS           50
@@ -101,13 +103,16 @@ typedef struct {
 
 #define ALARM_BLINK_MS        250     /* LED2 toggle period during Alarm */
 
-#define SIMULATE_SENSORS      1       /* 1 = button stands in for ToF and NFC */
+#define SIMULATE_SENSORS      1       /* 1 = button also drives each state (NFC still works) */
 #define LONG_PRESS_MS         1000    /* simulation: long press = wrong token */
 
 #define STACK_WIFI            512     /* words; driver calls + printf */
 #define PRIO_WIFI             (tskIDLE_PRIORITY + 1)   /* lowest: the driver busy-waits */
 
 #define WIFI_TXQ_LEN          8
+
+#define STACK_NFC             512     /* words; M24SR driver + printf */
+#define PRIO_NFC              (tskIDLE_PRIORITY + 2)   /* below Button: driver polls I2C */
 
 /* Delivery scan: 10 of 30 readings (1 per second) below 75 mm = package in */
 #define DELIVERY_SAMPLES      25
@@ -134,6 +139,8 @@ typedef struct {
 #define TEMP_PLACEHOLDER_TENTHS 230   /* 23.0 C until EnvTask reads the HTS221 */
 
 #define WIFI_RETRIES          2       /* attempts per message */
+#define WIFI_INIT_RETRY       3       /* extra module-init attempts after the first */
+#define WIFI_INIT_RETRY_MS    2000    /* pause between module-init attempts */
 #define WIFI_SETTLE_MS        100     /* pause after closing a connection */
 /* USER CODE END PD */
 
@@ -162,6 +169,7 @@ const osThreadAttr_t defaultTask_attributes = {
 TaskHandle_t      stateTaskHandle   = NULL;
 TaskHandle_t      buttonTaskHandle  = NULL;
 TaskHandle_t      monitorTaskHandle = NULL;
+TaskHandle_t      nfcTaskHandle     = NULL;
 
 /* Sensor Based Tasks */
 TaskHandle_t      deliveryTaskHandle = NULL;
@@ -337,8 +345,10 @@ int main(void)
   xTaskCreate(ButtonTask,  "Button",  STACK_BUTTON,  NULL, PRIO_BUTTON,  &buttonTaskHandle);
   xTaskCreate(MonitorTask, "Monitor", STACK_MONITOR, NULL, PRIO_MONITOR, &monitorTaskHandle);
   xTaskCreate(WiFiTask,    "WiFi",    STACK_WIFI,    NULL, PRIO_WIFI,    &wifiTaskHandle);
+  xTaskCreate(NfcTask,     "NFC",     STACK_NFC,     NULL, PRIO_NFC,     &nfcTaskHandle);
 
-  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle);
+  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle &&
+               nfcTaskHandle);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -867,7 +877,11 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin){
 		xTaskNotifyFromISR(buttonTaskHandle, FLAG_BUTTON, eSetBits, &woken);
 	}
 
-	// PC7 and PE4 are added here in phases 2 and 3
+	// PC7 is added here in phase 2
+	if ((GPIO_Pin == NFC_GPO_Pin) && (nfcTaskHandle != NULL)) {
+		xTaskNotifyFromISR(nfcTaskHandle, FLAG_NFC, eSetBits, &woken);  /* phone tapped the tag */
+	}
+
 	if (GPIO_Pin == ISM43362_DRDY_EXTI1_Pin) {
 		SPI_WIFI_ISR();          /* WiFi module has data ready */
 	}
@@ -882,6 +896,24 @@ static void post_event(EventType_t type, int32_t value){
 	if (xQueueSend(eventQueue, &ev, 0) != pdPASS){
 		droppedEvents++; //It won't block here - the timer task also calls this
 	}
+}
+
+/* ---------- Hooks used by NfcTask (nfc.c) ---------- */
+int App_NfcArmed(void)
+{
+  return (currentState == ST_STORED);
+}
+
+/* Correct password: ButtonTask runs the gesture scan, so a button press and
+ * an NFC write can never start two scans at the same time. */
+void App_NfcPasswordOk(void)
+{
+  xTaskNotify(buttonTaskHandle, FLAG_NFC_AUTH, eSetBits);
+}
+
+void App_NfcPasswordBad(void)
+{
+  post_event(EV_AUTH_FAIL, 0);
 }
 
 /* ---------- Software timer callback: runs in the timer service task ---------- */
@@ -1039,10 +1071,22 @@ static void ButtonTask(void *arg)
     /* Sleep until the ISR sets a bit; clear all bits on exit */
     xTaskNotifyWait(0, 0xFFFFFFFFUL, &bits, portMAX_DELAY);
 
+    /* NFC password accepted (from NfcTask): start the gesture scan */
+    if (bits & FLAG_NFC_AUTH)
+    {
+      if (currentState == ST_STORED)
+      {
+        log_printf("NFC: starting retrieval scan\n");
+        PackageRetrievalTask();              /* blocks up to 60 s */
+        xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);   /* drop presses/taps made during the scan */
+      }
+      continue;
+    }
+
     if (bits & FLAG_BUTTON)
     {
       vTaskDelay(pdMS_TO_TICKS(DEBOUNCE_MS));
-      xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);   /* discard bounce bits */
+      xTaskNotifyWait(0, FLAG_BUTTON, NULL, 0);    /* discard bounce bits, keep NFC */
 
       /* Released within 50 ms = bounce, not a real press */
       if (HAL_GPIO_ReadPin(BUTTON_EXTI13_GPIO_Port, BUTTON_EXTI13_Pin) != GPIO_PIN_RESET)
@@ -1058,7 +1102,7 @@ static void ButtonTask(void *arg)
       {
         vTaskDelay(pdMS_TO_TICKS(20));
       }
-      xTaskNotifyWait(0, 0xFFFFFFFFUL, NULL, 0);   /* discard release bounce */
+      xTaskNotifyWait(0, FLAG_BUTTON, NULL, 0);    /* discard release bounce, keep NFC */
       BaseType_t longPress = ((xTaskGetTickCount() - start) >= pdMS_TO_TICKS(LONG_PRESS_MS));
 
       /* The button stands in for whichever sensor would fire in this state */
@@ -1126,6 +1170,9 @@ static void MonitorTask(void *arg)
     log_printf("WiFi: stack free %lu bytes, dropped notifications %lu\n",
                (unsigned long)(uxTaskGetStackHighWaterMark(wifiTaskHandle) * sizeof(StackType_t)),
                (unsigned long)wifiDropped);
+
+    log_printf("NFC: stack free %lu bytes\n",
+               (unsigned long)(uxTaskGetStackHighWaterMark(nfcTaskHandle) * sizeof(StackType_t)));
   }
 }
 /* ---------- Queue a notification for WiFiTask (never blocks the caller) ---------- */
@@ -1259,11 +1306,23 @@ static void WiFiTask(void *arg)
   uint8_t ip[4];
   (void)arg;
 
+  vTaskDelay(pdMS_TO_TICKS(1000));
   log_printf("WiFi: initializing module...\n");
-  if (WIFI_Init() != WIFI_STATUS_OK)
   {
-    log_printf("WiFi: module init FAILED\n");
-    vTaskDelete(NULL);                       /* stop this task only */
+    int attempt = 0;
+
+    while (WIFI_Init() != WIFI_STATUS_OK)    /* each call resets the module */
+    {
+      if (attempt >= WIFI_INIT_RETRY)
+      {
+        log_printf("WiFi: module init FAILED after %d retries\n", WIFI_INIT_RETRY);
+        vTaskDelete(NULL);                   /* stop this task only */
+      }
+      attempt++;
+      log_printf("WiFi: module init failed, retry %d/%d in %d ms\n",
+                 attempt, WIFI_INIT_RETRY, WIFI_INIT_RETRY_MS);
+      vTaskDelay(pdMS_TO_TICKS(WIFI_INIT_RETRY_MS));
+    }
   }
 
   if (WIFI_GetMAC_Address(mac, sizeof(mac)) == WIFI_STATUS_OK)
@@ -1391,7 +1450,8 @@ static void DeliveryTask(void)
 }
 
 /* ---------- Retrieval (gesture code) scan ----------
- * Runs in ButtonTask context after a button press in STORED. Within
+ * Runs in ButtonTask context after a button press in STORED, or after
+ * NfcTask accepts the NFC password (FLAG_NFC_AUTH). Within
  * RETRIEVAL_WINDOW_MS the owner must produce, in this order:
  *   1. a reading below CODE_NEAR_MM            (hand close)
  *   2. a reading in (CODE_FAR_MIN_MM, CODE_FAR_MAX_MM)  (hand pulled back)
