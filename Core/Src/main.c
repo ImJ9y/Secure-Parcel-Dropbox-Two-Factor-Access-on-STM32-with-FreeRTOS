@@ -34,6 +34,8 @@
 #include "wifi_secrets.h"
 #include "tofl_driver.h"
 
+#include <stdlib.h>     /* strtol */
+#include <string.h>     /* strncmp, strcmp, strlen */
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -119,6 +121,20 @@ typedef struct {
 #define CODE_NEAR_MM          75
 #define CODE_FAR_MIN_MM       150
 #define CODE_FAR_MAX_MM       300
+
+#define CHECKIN_FAST_MS       3000    /* check-in while someone is sending commands */
+#define FAST_WINDOW_MS        60000   /* stay fast this long after the last command */
+#define CHECKIN_MS            30000   /* status line when nothing else is sent */
+#define CMD_LISTEN_MS         1000    /* how long to wait for a command reply */
+#define WIFI_RX_LEN           32      /* longest command we accept */
+
+#define SETPOINT_MIN_C        5
+#define SETPOINT_MAX_C        35
+#define SETPOINT_DEFAULT_C    22
+#define TEMP_PLACEHOLDER_TENTHS 230   /* 23.0 C until EnvTask reads the HTS221 */
+
+#define WIFI_RETRIES          2       /* attempts per message */
+#define WIFI_SETTLE_MS        100     /* pause after closing a connection */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -168,6 +184,10 @@ TaskHandle_t      wifiTaskHandle    = NULL;
 
 QueueHandle_t     wifiTxQueue       = NULL;
 static volatile uint32_t wifiDropped = 0;
+
+/* Interface with EnvTask (Phase 2): each variable has exactly one writer */
+volatile int32_t  tempTenthsC = TEMP_PLACEHOLDER_TENTHS;  /* written by EnvTask   */
+volatile int32_t  setpointC   = SETPOINT_DEFAULT_C;       /* written by WiFiTask  */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -202,6 +222,9 @@ static uint16_t tof_read_mm(void);
 static void DeliveryTask(void);
 static void PackageRetrievalTask(void);
 
+static void format_checkin(char *buf, size_t len);
+static void handle_command(char *cmd);
+static int  wifi_exchange(const char *text, char *rx, uint16_t rxMax, uint16_t *rxLen);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -308,17 +331,14 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
-  configASSERT(i2cMutex && logMutex && stateTimer && alarmBlinkTimer && eventQueue);
+  configASSERT(i2cMutex && logMutex && stateTimer && alarmBlinkTimer && eventQueue && wifiTxQueue);
 
   xTaskCreate(StateTask,   "State",   STACK_STATE,   NULL, PRIO_STATE,   &stateTaskHandle);
   xTaskCreate(ButtonTask,  "Button",  STACK_BUTTON,  NULL, PRIO_BUTTON,  &buttonTaskHandle);
   xTaskCreate(MonitorTask, "Monitor", STACK_MONITOR, NULL, PRIO_MONITOR, &monitorTaskHandle);
-
-
   xTaskCreate(WiFiTask,    "WiFi",    STACK_WIFI,    NULL, PRIO_WIFI,    &wifiTaskHandle);
-  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle);
 
-  configASSERT(i2cMutex && logMutex && stateTimer && alarmBlinkTimer && eventQueue && wifiTxQueue);
+  configASSERT(stateTaskHandle && buttonTaskHandle && monitorTaskHandle && wifiTaskHandle);
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -1102,6 +1122,10 @@ static void MonitorTask(void *arg)
                (unsigned)xPortGetFreeHeapSize(),
                (unsigned)xPortGetMinimumEverFreeHeapSize(),
                (unsigned)configTOTAL_HEAP_SIZE);
+
+    log_printf("WiFi: stack free %lu bytes, dropped notifications %lu\n",
+               (unsigned long)(uxTaskGetStackHighWaterMark(wifiTaskHandle) * sizeof(StackType_t)),
+               (unsigned long)wifiDropped);
   }
 }
 /* ---------- Queue a notification for WiFiTask (never blocks the caller) ---------- */
@@ -1132,6 +1156,100 @@ static const char *state_message(State_t s)
     case ST_ALARM:     return "ALERT: wrong token, alarm on";
     default:           return "Unknown state";
   }
+}
+
+/* ---------- Status line: state, temperature, setpoint ---------- */
+static void format_checkin(char *buf, size_t len)
+{
+  int32_t t = tempTenthsC;
+  const char *sign = (t < 0) ? "-" : "";
+  if (t < 0) t = -t;
+
+  snprintf(buf, len, "[%lu s] %s, TEMP %s%ld.%ld C, setpoint %ld C\n",
+           (unsigned long)(xTaskGetTickCount() / 1000), state_name(currentState),
+           sign, (long)(t / 10), (long)(t % 10), (long)setpointC);
+}
+
+/* ---------- Commands from the phone: SET <n>, STATUS ---------- */
+static void handle_command(char *cmd)
+{
+  /* Cut the line at the first \r or \n */
+  for (char *p = cmd; *p != '\0'; p++)
+  {
+    if ((*p == '\r') || (*p == '\n')) { *p = '\0'; break; }
+  }
+
+  log_printf("WiFi <- %s\n", cmd);
+
+  if (strncmp(cmd, "SET ", 4) == 0)
+  {
+    char *end;
+    long value = strtol(cmd + 4, &end, 10);
+
+    if ((end != cmd + 4) && (value >= SETPOINT_MIN_C) && (value <= SETPOINT_MAX_C))
+    {
+      setpointC = (int32_t)value;
+      notify_phone("Setpoint set to %ld C\n", value);
+    }
+    else
+    {
+      notify_phone("Invalid setpoint, use SET %d..%d\n", SETPOINT_MIN_C, SETPOINT_MAX_C);
+    }
+  }
+  else if (strcmp(cmd, "STATUS") == 0)
+  {
+    char line[64];
+    format_checkin(line, sizeof(line));
+    notify_phone("%s", line);
+  }
+  else
+  {
+    notify_phone("Unknown command. Use SET <n> or STATUS\n");
+  }
+}
+
+/* ---------- One exchange: connect, send a line, listen for a reply, close ----------
+ * Retries once if the connection or send fails, and pauses after every close so the
+ * module is ready for the next connection. */
+static int wifi_exchange(const char *text, char *rx, uint16_t rxMax, uint16_t *rxLen)
+{
+  static const uint8_t serverIp[4] = SERVER_IP;
+  uint16_t sent;
+
+  *rxLen = 0;
+
+  for (int attempt = 1; attempt <= WIFI_RETRIES; attempt++)
+  {
+    if (WIFI_OpenClientConnection(0, WIFI_TCP_PROTOCOL, "notify",
+                                  serverIp, SERVER_PORT, 0) != WIFI_STATUS_OK)
+    {
+      log_printf("WiFi: listener not reachable (try %d)\n", attempt);
+      vTaskDelay(pdMS_TO_TICKS(WIFI_SETTLE_MS));
+      continue;
+    }
+
+    if (WIFI_SendData(0, (const uint8_t *)text, (uint16_t)strlen(text),
+                      &sent, 1000) == WIFI_STATUS_OK)
+    {
+      log_printf("WiFi -> %s", text);
+
+      if (WIFI_ReceiveData(0, (uint8_t *)rx, rxMax, rxLen, CMD_LISTEN_MS) != WIFI_STATUS_OK)
+      {
+        *rxLen = 0;                 /* nothing typed, or receive failed */
+      }
+
+      WIFI_CloseClientConnection(0);
+      vTaskDelay(pdMS_TO_TICKS(WIFI_SETTLE_MS));   /* let the module settle */
+      return 1;
+    }
+
+    log_printf("WiFi: send failed (try %d)\n", attempt);
+    WIFI_CloseClientConnection(0);
+    vTaskDelay(pdMS_TO_TICKS(WIFI_SETTLE_MS));
+  }
+
+  wifiDropped++;                    /* both attempts failed */
+  return 0;
 }
 
 /* ---------- WiFi task: joins the hotspot (Phase 4, step W2) ---------- */
@@ -1166,36 +1284,31 @@ static void WiFiTask(void *arg)
     log_printf("WiFi: connected, IP %d.%d.%d.%d\n", ip[0], ip[1], ip[2], ip[3]);
   }
 
-  /* ---- Send loop: sleep until a notification arrives, then deliver it ---- */
+  /* ---- Main loop: send each notification; every 30 s of quiet, check in ---- */
   {
-    static const uint8_t serverIp[4] = SERVER_IP;
-    WifiMsg_t msg;
-    uint16_t  sent;
+    WifiMsg_t  msg;
+    char       reply[WIFI_RX_LEN];
+    uint16_t   rlen;
+    TickType_t fastUntil = 0;          /* end of "conversation mode" */
 
     for (;;)
     {
-      xQueueReceive(wifiTxQueue, &msg, portMAX_DELAY);
+      /* Fast check-ins for a minute after a command, slow ones otherwise */
+      TickType_t wait = ((int32_t)(fastUntil - xTaskGetTickCount()) > 0)
+                        ? pdMS_TO_TICKS(CHECKIN_FAST_MS)
+                        : pdMS_TO_TICKS(CHECKIN_MS);
 
-      if (WIFI_OpenClientConnection(0, WIFI_TCP_PROTOCOL, "notify",
-                                    serverIp, SERVER_PORT, 0) != WIFI_STATUS_OK)
+      if (xQueueReceive(wifiTxQueue, &msg, wait) != pdPASS)
       {
-        log_printf("WiFi: listener not reachable, message dropped\n");
-        wifiDropped++;
-        continue;
+        format_checkin(msg.text, sizeof(msg.text));   /* quiet: status line */
       }
 
-      if (WIFI_SendData(0, (uint8_t *)msg.text, (uint16_t)strlen(msg.text),
-                        &sent, 1000) == WIFI_STATUS_OK)
+      if (wifi_exchange(msg.text, reply, sizeof(reply) - 1, &rlen) && (rlen > 0))
       {
-        log_printf("WiFi -> %s", msg.text);
+        reply[rlen] = '\0';
+        handle_command(reply);
+        fastUntil = xTaskGetTickCount() + pdMS_TO_TICKS(FAST_WINDOW_MS);
       }
-      else
-      {
-        log_printf("WiFi: send failed\n");
-        wifiDropped++;
-      }
-
-      WIFI_CloseClientConnection(0);
     }
   }
 }
