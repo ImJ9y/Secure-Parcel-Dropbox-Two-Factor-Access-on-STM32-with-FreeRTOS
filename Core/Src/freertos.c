@@ -59,9 +59,25 @@ void vApplicationMallocFailedHook(void);
 /* USER CODE BEGIN 4 */
 void vApplicationStackOverflowHook(xTaskHandle xTask, signed char *pcTaskName)
 {
-   /* Run time stack overflow checking is performed if
-   configCHECK_FOR_STACK_OVERFLOW is defined to 1 or 2. This hook function is
-   called if a stack overflow is detected. */
+  /* A stack overflow has already corrupted memory, so continuing would only
+   * cause a random hang later. Report the task name over UART (polled, no
+   * RTOS calls), turn LED2 on and halt so the fault is obvious. */
+  extern UART_HandleTypeDef huart1;
+  static const char msg[] = "\r\n!!! STACK OVERFLOW in task: ";
+  (void)xTask;
+
+  taskDISABLE_INTERRUPTS();
+  HAL_UART_Transmit(&huart1, (uint8_t *)msg, sizeof(msg) - 1, 100);
+  for (const signed char *p = pcTaskName; (p != NULL) && (*p != '\0'); p++)
+  {
+    HAL_UART_Transmit(&huart1, (uint8_t *)p, 1, 100);
+  }
+  HAL_UART_Transmit(&huart1, (uint8_t *)"\r\n", 2, 100);
+  HAL_GPIO_WritePin(LED2_GPIO_Port, LED2_Pin, GPIO_PIN_SET);
+
+  for (;;)
+  {
+  }
 }
 /* USER CODE END 4 */
 
